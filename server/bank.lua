@@ -79,7 +79,16 @@ function Bank.ensureTable()
             `fromBalance`   BIGINT            DEFAULT NULL,
             `toBalance`     BIGINT            DEFAULT NULL,
             `createdAt`     TIMESTAMP         NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            `operationId`  VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+            `sourceResource` VARCHAR(255) DEFAULT NULL,
+            `fromOwnerCharId` INT UNSIGNED DEFAULT NULL,
+            `toOwnerCharId`   INT UNSIGNED DEFAULT NULL,
+            `fromAccountType` VARCHAR(16) DEFAULT NULL,
+            `toAccountType`   VARCHAR(16) DEFAULT NULL,
+            `fromJobId`       INT UNSIGNED DEFAULT NULL,
+            `toJobId`         INT UNSIGNED DEFAULT NULL,
             PRIMARY KEY (`txId`),
+            UNIQUE KEY `uq_tx_operation_type` (`operationId`, `type`),
             KEY `idx_tx_actor`   (`actorCharId`),
             KEY `idx_tx_from`    (`fromAccountId`),
             KEY `idx_tx_to`      (`toAccountId`),
@@ -180,6 +189,101 @@ local function bankRead(kind, sql, params)
     return result
 end
 
+-- One operation can write more than one ledger row (SystemPayFrom). The per-start
+-- nonce and local sequence identify those rows without predicting auto-increment ids.
+-- The unique key makes a collision fail the write instead of misidentifying a row.
+local operationNonce = ('%x-%08x%08x%08x'):format(os.time(),
+    math.random(0, 0xffffffff), math.random(0, 0xffffffff), math.random(0, 0xffffffff))
+local operationSequence = 0
+
+local function nextOperation()
+    operationSequence = operationSequence + 1
+    return ('%s-%x'):format(operationNonce, operationSequence)
+end
+
+-- Read the endpoint balances and ownership in the SAME transaction as the change.
+-- An UPDATE to either account still holds its row lock when this runs.
+local ledgerColumns = [[
+    INSERT INTO `bank_transactions`
+        (`actorCharId`, `fromAccountId`, `toAccountId`, `amount`, `type`, `message`, `fromBalance`, `toBalance`,
+         `operationId`, `sourceResource`, `fromOwnerCharId`, `toOwnerCharId`,
+         `fromAccountType`, `toAccountType`, `fromJobId`, `toJobId`)
+]]
+local function ledgerRow(operationId, kind, actor, amount, message, fromId, toId, origin)
+    return {
+        query = ledgerColumns .. [[
+            SELECT IF(?, ?, NULL), refs.fromId, refs.toId, ?, ?, ?, f.balance, t.balance,
+                ?, ?, f.ownerCharId, t.ownerCharId, f.type, t.type, f.jobId, t.jobId
+            FROM (SELECT IF(?, ?, NULL) AS fromId, IF(?, ?, NULL) AS toId) refs
+            LEFT JOIN `bank_accounts` f ON f.accountId = refs.fromId
+            LEFT JOIN `bank_accounts` t ON t.accountId = refs.toId
+        ]],
+        values = { actor ~= nil, actor or 0, amount, kind, message, operationId, origin or GetCurrentResourceName(),
+            fromId ~= nil, fromId or 0, toId ~= nil, toId or 0 },
+    }
+end
+
+local committedSelect = [[SELECT `txId`, `operationId`, `type`, `amount`, `message`, `actorCharId`, `sourceResource`,
+    `fromAccountId`, `fromOwnerCharId`, `fromAccountType`, `fromJobId`, `fromBalance`,
+    `toAccountId`, `toOwnerCharId`, `toAccountType`, `toJobId`, `toBalance`,
+    UNIX_TIMESTAMP(`createdAt`) AS `createdAt` FROM `bank_transactions`]]
+
+local function committedPayload(row)
+    local function leg(id, owner, kind, job, balance)
+        if id then
+            return { accountId = id, ownerCharId = owner, accountType = kind, jobId = job, balanceAfter = balance }
+        end
+    end
+    return {
+        txId = row.txId, operationId = row.operationId, type = row.type, amount = row.amount,
+        actorCharId = row.actorCharId, sourceResource = row.sourceResource, message = row.message,
+        createdAt = row.createdAt,
+        from = leg(row.fromAccountId, row.fromOwnerCharId, row.fromAccountType, row.fromJobId, row.fromBalance),
+        to = leg(row.toAccountId, row.toOwnerCharId, row.toAccountType, row.toJobId, row.toBalance),
+    }
+end
+
+-- Live news is a separate read, never on the payment's path back to its caller.
+-- Bound the backlog if the database stalls. The ledger still holds all committed rows.
+local pendingOperations, announcing, missedOperations = {}, false, 0
+local ANNOUNCE_BATCH, ANNOUNCE_LIMIT = 64, 1024
+
+local function announceCommitted(operationId)
+    if #pendingOperations >= ANNOUNCE_LIMIT then
+        missedOperations = missedOperations + 1
+        return
+    end
+    pendingOperations[#pendingOperations + 1] = operationId
+    if announcing then return end
+    announcing = true
+    CreateThread(function()
+        while #pendingOperations > 0 do
+            local queued = pendingOperations
+            pendingOperations = {}
+            for first = 1, #queued, ANNOUNCE_BATCH do
+                local ids = table.move(queued, first, math.min(first + ANNOUNCE_BATCH - 1, #queued), 1, {})
+                local marks = string.rep('?,', #ids):sub(1, -2)
+                local rows = bankRead('query',
+                    committedSelect .. ' WHERE `operationId` IN (' .. marks .. ') ORDER BY `txId`', ids)
+                local read = {}
+                for _, row in ipairs(rows or {}) do
+                    read[row.operationId] = true
+                    WhipEmit('whip_core:bank:transactionCommitted', committedPayload(row))
+                end
+                for _, id in ipairs(ids) do
+                    if not read[id] then missedOperations = missedOperations + 1 end
+                end
+            end
+            if missedOperations > 0 then
+                print(('[whip_core:bank] could not announce %d committed bank operation(s); see the ledger')
+                    :format(missedOperations))
+                missedOperations = 0
+            end
+        end
+        announcing = false
+    end)
+end
+
 --- An account's balance after a write, for the event. The money has already moved, so a failed read
 --- here must not throw out of the caller (which then never recorded a receipt): it answers nil.
 ---@return number|nil
@@ -248,7 +352,7 @@ end
 ---@param isDefault boolean|nil
 ---@return table|nil account
 ---@return string|nil error
-function Bank.CreateAccount(ownerCharId, label, accountType, isDefault, jobId)
+function Bank.CreateAccount(ownerCharId, label, accountType, isDefault, jobId, origin)
     label = label or Config.DefaultAccountLabel
     -- 'personal' unless asked: a character's own account is always a personal one.
     accountType = accountType or 'personal'
@@ -298,10 +402,16 @@ function Bank.CreateAccount(ownerCharId, label, accountType, isDefault, jobId)
         }
     end
     -- The starting balance is money entering the game, so it gets a ledger row like any other deposit.
+    local openingOperation
     if startBalance > 0 then
+        openingOperation = nextOperation()
         queries[#queries + 1] = {
-            query  = 'INSERT INTO `bank_transactions` (`actorCharId`, `toAccountId`, `amount`, `type`, `message`, `toBalance`) VALUES (?, ' .. byNumber .. ', ?, ?, ?, ?)',
-            values = { ownerCharId, accountNumber, startBalance, 'deposit', 'Starting balance', startBalance },
+            query = ledgerColumns .. [[
+                SELECT IF(?, ?, NULL), NULL, accountId, balance, 'deposit', 'Starting balance', NULL, balance,
+                    ?, ?, NULL, ownerCharId, NULL, type, NULL, jobId
+                FROM `bank_accounts` WHERE `accountNumber` = ?
+            ]],
+            values = { ownerCharId ~= nil, ownerCharId or 0, openingOperation, origin or GetCurrentResourceName(), accountNumber },
         }
     end
 
@@ -338,6 +448,7 @@ function Bank.CreateAccount(ownerCharId, label, accountType, isDefault, jobId)
         frozen        = false,
     }
 
+    if openingOperation then announceCommitted(openingOperation) end
     return account
 end
 
@@ -768,7 +879,7 @@ end
 ---@param message string|nil
 ---@return boolean success
 ---@return string|nil error
-function Bank.Deposit(accountId, amount, actorCharId, message)
+function Bank.Deposit(accountId, amount, actorCharId, message, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
@@ -785,9 +896,10 @@ function Bank.Deposit(accountId, amount, actorCharId, message)
     if not mayPay then return false, payWhy end
 
     -- Atomic: update balance + log transaction
+    local operationId = nextOperation()
     local ok, err = bankWrite({
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = {amount, accountId} },
-        { query = 'INSERT INTO `bank_transactions` (`actorCharId`, `toAccountId`, `amount`, `type`, `message`, `toBalance`) VALUES (?, ?, ?, ?, ?, (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?))', values = {actorCharId, accountId, amount, 'deposit', message or 'Deposit', accountId} },
+        ledgerRow(operationId, 'deposit', actorCharId, amount, message or 'Deposit', nil, accountId, origin),
     })
 
     if not ok then
@@ -804,7 +916,7 @@ function Bank.Deposit(accountId, amount, actorCharId, message)
         ownerCharId = account.ownerCharId, accountType = account.type, label = account.label,
     }
     bankEmit('whip_core:bank:balanceChanged', txData)
-
+    announceCommitted(operationId)
     return true
 end
 
@@ -828,11 +940,12 @@ local function debitCheck(accountId, amount, actor)
 end
 
 --- A debit's two statements: the balance and its ledger row.
-local function debitQueries(accountId, amount, actorCharId, message, ledgerDefault)
+local function debitQueries(accountId, amount, actorCharId, message, ledgerDefault, origin)
+    local operationId = nextOperation()
     return {
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` - ? WHERE `accountId` = ?', values = {amount, accountId} },
-        { query = 'INSERT INTO `bank_transactions` (`actorCharId`, `fromAccountId`, `amount`, `type`, `message`, `fromBalance`) VALUES (?, ?, ?, ?, ?, (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?))', values = {actorCharId, accountId, amount, 'withdraw', message or ledgerDefault, accountId} },
-    }
+        ledgerRow(operationId, 'withdraw', actorCharId, amount, message or ledgerDefault, accountId, nil, origin),
+    }, operationId
 end
 
 --- Change the amount of a debit built by debitQueries and not yet written (a held payment partly
@@ -862,12 +975,13 @@ end
 
 --- A debit landed: tell listeners, with the balance it left. A failed read answers nil rather than
 --- throwing out of the caller, which would then never record its receipt.
-local function announceDebit(accountId, amount, actorCharId, message)
+local function announceDebit(accountId, amount, actorCharId, message, operationId)
     local txData = {
         type = 'withdraw', accountId = accountId, amount = amount,
         actorCharId = actorCharId, newBalance = balanceOf(accountId), message = message,
     }
     bankEmit('whip_core:bank:balanceChanged', txData)
+    announceCommitted(operationId)
 end
 
 --- The debit itself, once the caller has decided it may happen — Withdraw by checking the actor's
@@ -881,7 +995,7 @@ end
 ---@param asActor boolean|nil  the actor withdraws on their own permission (Withdraw): see debitCheck
 ---@return boolean success
 ---@return string|nil error
-local function debit(accountId, amount, actorCharId, message, ledgerDefault, hooks, asActor)
+local function debit(accountId, amount, actorCharId, message, ledgerDefault, hooks, asActor, origin)
     local okCheck, why = debitCheck(accountId, amount, asActor and actorCharId or nil)
     if not okCheck then return false, why end
 
@@ -891,7 +1005,8 @@ local function debit(accountId, amount, actorCharId, message, ledgerDefault, hoo
     -- error, so it would commit as if the money moved. The overdraft rule is the chk_balance_nonneg
     -- CHECK constraint: going negative raises a real error, which rolls back debit and ledger
     -- together. The check above only gives the player a useful message in the ordinary case.
-    local ok, err = bankWrite(debitQueries(accountId, amount, actorCharId, message, ledgerDefault), {
+    local queries, operationId = debitQueries(accountId, amount, actorCharId, message, ledgerDefault, origin)
+    local ok, err = bankWrite(queries, {
         debitFrom = accountId, amount = amount,
         before = hooks and hooks.before, undo = hooks and hooks.undo, with = hooks and hooks.with,
     })
@@ -900,7 +1015,7 @@ local function debit(accountId, amount, actorCharId, message, ledgerDefault, hoo
         return false, err
     end
 
-    announceDebit(accountId, amount, actorCharId, message)
+    announceDebit(accountId, amount, actorCharId, message, operationId)
     return true
 end
 
@@ -908,7 +1023,7 @@ end
 --- write it pays for (Money.charge): the queries, and what to run once they have landed.
 ---@return table[]|nil queries
 ---@return string|function why_or_landed  why not, or a function announcing the debit once it landed
-function Bank.prepareWithdraw(accountId, amount, actorCharId, message)
+function Bank.prepareWithdraw(accountId, amount, actorCharId, message, origin)
     amount = Sanitize.amount(amount)
     if not amount then return nil, AMOUNT_ERR end
     if not Bank.HasPermission(accountId, actorCharId, 'withdraw') then
@@ -916,12 +1031,12 @@ function Bank.prepareWithdraw(accountId, amount, actorCharId, message)
     end
     local okCheck, why = debitCheck(accountId, amount, actorCharId)
     if not okCheck then return nil, why --[[@as string]] end
-    local queries = debitQueries(accountId, amount, actorCharId, message, 'Withdrawal')
+    local queries, operationId = debitQueries(accountId, amount, actorCharId, message, 'Withdrawal', origin)
     return queries, function()
         -- What was written: a refund of part of it before it landed made the debit smaller (Bank.setDebitAmount, on
         -- these same queries), and the event must not say the first sum (audit 20, ECO-5)
         local _, written = Bank.debitOf(queries)
-        announceDebit(accountId, written or amount, actorCharId, message)
+        announceDebit(accountId, written or amount, actorCharId, message, operationId)
     end
 end
 
@@ -933,7 +1048,7 @@ end
 ---@param hooks table|nil  whip_core only: { before, undo } around the commit (see bankWrite)
 ---@return boolean success
 ---@return string|nil error
-function Bank.Withdraw(accountId, amount, actorCharId, message, hooks)
+function Bank.Withdraw(accountId, amount, actorCharId, message, hooks, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
@@ -941,7 +1056,7 @@ function Bank.Withdraw(accountId, amount, actorCharId, message, hooks)
     if not Bank.HasPermission(accountId, actorCharId, 'withdraw') then
         return false, 'No withdraw permission on this account'
     end
-    return debit(accountId, amount, actorCharId, message, 'Withdrawal', hooks, true)
+    return debit(accountId, amount, actorCharId, message, 'Withdrawal', hooks, true, origin)
 end
 
 --- Take money OUT of an account with no permission check: a fine, an impound fee, a bill. The same
@@ -953,11 +1068,11 @@ end
 ---@param actorCharId number|nil  who caused it, for the ledger
 ---@return boolean success
 ---@return string|nil error
-function Bank.SystemWithdraw(accountId, amount, message, actorCharId)
+function Bank.SystemWithdraw(accountId, amount, message, actorCharId, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
-    return debit(accountId, amount, actorCharId, message, 'System withdrawal')
+    return debit(accountId, amount, actorCharId, message, 'System withdrawal', nil, nil, origin)
 end
 
 --- The transfer itself, once the caller has decided it may happen (see debit).
@@ -971,7 +1086,7 @@ end
 ---       another character of theirs (Bank.notOwnOther)
 ---@return boolean success
 ---@return string|nil error
-local function move(fromAccountId, toAccountId, amount, actorCharId, message, ledgerDefault, asActor)
+local function move(fromAccountId, toAccountId, amount, actorCharId, message, ledgerDefault, asActor, origin)
     if fromAccountId == toAccountId then return false, 'Cannot transfer to the same account' end
 
     local fromAccount, fromErr = Bank.GetAccount(fromAccountId)
@@ -994,10 +1109,11 @@ local function move(fromAccountId, toAccountId, amount, actorCharId, message, le
     --
     -- As Withdraw: chk_balance_nonneg enforces the overdraft rule, so a refused debit errors and the
     -- credit and the ledger roll back with it.
+    local operationId = nextOperation()
     local ok, err = bankWrite({
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` - ? WHERE `accountId` = ?', values = {amount, fromAccountId} },
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = {amount, toAccountId} },
-        { query = 'INSERT INTO `bank_transactions` (`actorCharId`, `fromAccountId`, `toAccountId`, `amount`, `type`, `message`, `fromBalance`, `toBalance`) VALUES (?, ?, ?, ?, ?, ?, (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?), (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?))', values = {actorCharId, fromAccountId, toAccountId, amount, 'transfer', message or ledgerDefault, fromAccountId, toAccountId} },
+        ledgerRow(operationId, 'transfer', actorCharId, amount, message or ledgerDefault, fromAccountId, toAccountId, origin),
     }, { debitFrom = fromAccountId, amount = amount })
 
     if not ok then
@@ -1016,7 +1132,7 @@ local function move(fromAccountId, toAccountId, amount, actorCharId, message, le
         toOwnerCharId = toAccount.ownerCharId, toAccountType = toAccount.type, toLabel = toAccount.label,
     }
     bankEmit('whip_core:bank:balanceChanged', txData)
-
+    announceCommitted(operationId)
     return true
 end
 
@@ -1028,7 +1144,7 @@ end
 ---@param message string|nil
 ---@return boolean success
 ---@return string|nil error
-function Bank.Transfer(fromAccountId, toAccountId, amount, actorCharId, message)
+function Bank.Transfer(fromAccountId, toAccountId, amount, actorCharId, message, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
@@ -1037,7 +1153,7 @@ function Bank.Transfer(fromAccountId, toAccountId, amount, actorCharId, message)
     if not Bank.HasPermission(fromAccountId, actorCharId, 'withdraw') then
         return false, 'No withdraw permission on source account'
     end
-    return move(fromAccountId, toAccountId, amount, actorCharId, message, 'Transfer', true)
+    return move(fromAccountId, toAccountId, amount, actorCharId, message, 'Transfer', true, origin)
 end
 
 --- Move money between two accounts with no permission check — payroll from a business account,
@@ -1049,11 +1165,11 @@ end
 ---@param actorCharId number|nil
 ---@return boolean success
 ---@return string|nil error
-function Bank.SystemTransfer(fromAccountId, toAccountId, amount, message, actorCharId)
+function Bank.SystemTransfer(fromAccountId, toAccountId, amount, message, actorCharId, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
-    return move(fromAccountId, toAccountId, amount, actorCharId, message, 'System transfer')
+    return move(fromAccountId, toAccountId, amount, actorCharId, message, 'System transfer', nil, origin)
 end
 
 --- Money made on the spot, paid on FROM an account: a lore character paying a player (server/director/lore.lua).
@@ -1079,15 +1195,13 @@ function Bank.SystemPayFrom(fromAccountId, toAccountId, amount, message, madeNot
     if not toAccount then return false, toErr or 'Destination account not found' end
     if DbBool(toAccount.frozen) then return false, 'Destination account is frozen' end
 
-    local balance = '(SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?)'
+    local operationId = nextOperation()
     local ok, err = bankWrite({
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = { amount, fromAccountId } },
-        { query = 'INSERT INTO `bank_transactions` (`toAccountId`, `amount`, `type`, `message`, `toBalance`) VALUES (?, ?, ?, ?, ' .. balance .. ')',
-          values = { fromAccountId, amount, 'deposit', madeNote or 'Paid in', fromAccountId } },
+        ledgerRow(operationId, 'deposit', nil, amount, madeNote or 'Paid in', nil, fromAccountId),
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` - ? WHERE `accountId` = ?', values = { amount, fromAccountId } },
         { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = { amount, toAccountId } },
-        { query = 'INSERT INTO `bank_transactions` (`fromAccountId`, `toAccountId`, `amount`, `type`, `message`, `fromBalance`, `toBalance`) VALUES (?, ?, ?, ?, ?, ' .. balance .. ', ' .. balance .. ')',
-          values = { fromAccountId, toAccountId, amount, 'transfer', message or 'Transfer', fromAccountId, toAccountId } },
+        ledgerRow(operationId, 'transfer', nil, amount, message or 'Transfer', fromAccountId, toAccountId),
     }, { debitFrom = fromAccountId, amount = amount })
     if not ok then return false, err end
 
@@ -1104,6 +1218,7 @@ function Bank.SystemPayFrom(fromAccountId, toAccountId, amount, message, madeNot
         toOwnerCharId = toAccount.ownerCharId, toAccountType = toAccount.type, toLabel = toAccount.label,
     }
     bankEmit('whip_core:bank:balanceChanged', tx)
+    announceCommitted(operationId)
     return true
 end
 
@@ -1119,7 +1234,9 @@ function Bank.GetTransactions(accountId, limit, offset)
     limit  = Sanitize.int(limit, 1, 500, 50)
     offset = Sanitize.int(offset, 0, 1000000, 0)
     local rows, err = bankRead('query',
-        'SELECT * FROM `bank_transactions` WHERE `fromAccountId` = ? OR `toAccountId` = ? ORDER BY `txId` DESC LIMIT ? OFFSET ?',
+        [[SELECT `txId`, `actorCharId`, `fromAccountId`, `toAccountId`, `amount`, `type`, `message`,
+            `fromBalance`, `toBalance`, `createdAt` FROM `bank_transactions`
+            WHERE `fromAccountId` = ? OR `toAccountId` = ? ORDER BY `txId` DESC LIMIT ? OFFSET ?]],
         {accountId, accountId, limit, offset}
     )
     return rows or {}, err
@@ -1305,20 +1422,23 @@ end
 ---@param hooks table|nil  whip_core only: { with = stores } written in the same transaction (see bankWrite)
 ---@return boolean success
 ---@return string|nil error
-function Bank.SystemDeposit(accountId, amount, message, actorCharId, hooks)
+function Bank.SystemDeposit(accountId, amount, message, actorCharId, hooks, origin)
     local whole = Sanitize.amount(amount)
     if not whole then return false, AMOUNT_ERR end
     amount = whole
+
+    local operationId = nextOperation()
+    local queries = {
+        { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = {amount, accountId} },
+        ledgerRow(operationId, 'deposit', actorCharId, amount, message or 'System deposit', nil, accountId, origin),
+    }
 
     -- During whip_core's own stop, sent without waiting: a stop step that waits never comes back (a
     -- pump's unspent bank prepay is refunded at step 20). One transaction with no read first: the CHECK
     -- constraints still refuse a closed account, and an unknown one changes no row. (It can't say what
     -- happened, so it is only for the stop.)
     if CoreStop and CoreStop.running then
-        local sent = pcall(MySQL.transaction --[[@as function]], {
-            { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = {amount, accountId} },
-            { query = 'INSERT INTO `bank_transactions` (`actorCharId`, `toAccountId`, `amount`, `type`, `message`, `toBalance`) VALUES (?, ?, ?, ?, ?, (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?))', values = {actorCharId, accountId, amount, 'deposit', message or 'System deposit', accountId} },
-        })
+        local sent = pcall(MySQL.transaction --[[@as function]], queries)
         if sent then return true end
         return false, 'could not send the deposit while stopping'
     end
@@ -1329,10 +1449,7 @@ function Bank.SystemDeposit(accountId, amount, message, actorCharId, hooks)
     -- Said plainly; one closed after this read is refused by chk_closed_empty.
     if account.closedAt ~= nil then return false, 'Account is closed' end
 
-    local ok, err = bankWrite({
-        { query = 'UPDATE `bank_accounts` SET `balance` = `balance` + ? WHERE `accountId` = ?', values = {amount, accountId} },
-        { query = 'INSERT INTO `bank_transactions` (`actorCharId`, `toAccountId`, `amount`, `type`, `message`, `toBalance`) VALUES (?, ?, ?, ?, ?, (SELECT `balance` FROM `bank_accounts` WHERE `accountId` = ?))', values = {actorCharId, accountId, amount, 'deposit', message or 'System deposit', accountId} },
-    }, { with = hooks and hooks.with })
+    local ok, err = bankWrite(queries, { with = hooks and hooks.with })
 
     if not ok then
         return false, err
@@ -1346,6 +1463,7 @@ function Bank.SystemDeposit(accountId, amount, message, actorCharId, hooks)
         ownerCharId = account.ownerCharId, accountType = account.type, label = account.label,   -- (see Bank.Deposit)
     }
     bankEmit('whip_core:bank:balanceChanged', txData)
+    announceCommitted(operationId)
 
     return true
 end
@@ -1408,8 +1526,7 @@ local function reasonAndActor(opts)
 end
 
 --- A system money movement a SATELLITE asked for, on the activity log with the resource's name.
---- The bank ledger has the movement itself; what it cannot say is which resource moved money with
---- no permission check, and that is the question an admin will be asking.
+--- Also keep it on the character's activity timeline so an admin can find it there.
 ---@param what string  'deposit to #5', 'withdrawal from #5', 'transfer #5 → #9'
 local function logSystemMove(what, amount, reason, actorCharId, by)
     if not by then return end   -- whip_core's own system moves are its ordinary business
@@ -1523,6 +1640,15 @@ exports('GetBankAccessList', function(accountId)
     return outRows(Bank.GetAccessList(accountId))
 end)
 
+--- A ledger row for an observer who kept its txId. Older rows have no captured account metadata.
+exports('GetBankTransaction', function(txId)
+    txId = Sanitize.id(txId)
+    if not txId then return false, 'txId is a positive whole number' end
+    local rows, err = bankRead('query', committedSelect .. ' WHERE `txId` = ?', { txId })
+    if not rows or not rows[1] then return false, err or 'No such bank transaction' end
+    return committedPayload(rows[1])
+end)
+
 --- Open a bank account.
 ---
 --- `false`, not nil, on failure: a FiveM export truncates its return list at the first nil, which
@@ -1533,6 +1659,7 @@ end)
 ---@return table|false account
 ---@return string|nil err
 exports('CreateBankAccount', function(owner, label, opts)
+    local origin = Registry.caller()
     if label == false then label = nil end   -- false = not given
     if opts ~= nil and type(opts) ~= 'table' then return false, "opts is { type?, job? }: CreateBankAccount(owner, label, { type = 'savings' })" end
     local accountType, job = opts and opts.type, opts and opts.job
@@ -1558,7 +1685,7 @@ exports('CreateBankAccount', function(owner, label, opts)
             return false, ('A character may have at most %d savings and shared accounts'):format(limit)
         end
     end
-    local account, err = Bank.CreateAccount(ownerCharId, label, accountType, false, jobId)
+    local account, err = Bank.CreateAccount(ownerCharId, label, accountType, false, jobId, origin)
     if not account then return false, err or 'Could not create the account' end
     return account
 end)
@@ -1642,27 +1769,30 @@ local function optsReason(opts)
 end
 
 exports('BankDeposit', function(accountId, amount, actor, opts)
+    local origin = Registry.caller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
     if not charId then return false, why end
-    return Bank.Deposit(accountId, amount, charId, reason)
+    return Bank.Deposit(accountId, amount, charId, reason, origin)
 end)
 
 exports('BankWithdraw', function(accountId, amount, actor, opts)
+    local origin = Registry.caller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
     if not charId then return false, why end
-    return Bank.Withdraw(accountId, amount, charId, reason)
+    return Bank.Withdraw(accountId, amount, charId, reason, nil, origin)
 end)
 
 exports('BankTransfer', function(fromId, toId, amount, actor, opts)
+    local origin = Registry.caller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
     if not charId then return false, why end
-    return Bank.Transfer(fromId, toId, amount, charId, reason)
+    return Bank.Transfer(fromId, toId, amount, charId, reason, origin)
 end)
 
 -- ---- The SYSTEM's money: no permission check, so the caller decides who may ----
@@ -1672,10 +1802,11 @@ end)
 
 --- Pay money into an account — a sale's takings, a wage, a refund.
 exports('BankSystemDeposit', function(accountId, amount, opts)
+    local origin = Registry.caller()
     local by = Log.byCaller()   -- before anything can yield
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
-    local ok, err = Bank.SystemDeposit(accountId, amount, reason, actor)
+    local ok, err = Bank.SystemDeposit(accountId, amount, reason, actor, nil, origin)
     if ok then logSystemMove(('deposit to account #%s'):format(tostring(accountId)), amount, reason, actor, by) end
     return ok, err
 end)
@@ -1683,20 +1814,22 @@ end)
 --- Take money out of an account — a fine, a fee, a bill. Refused for a frozen account or
 --- one without enough in it.
 exports('BankSystemWithdraw', function(accountId, amount, opts)
+    local origin = Registry.caller()
     local by = Log.byCaller()
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
-    local ok, err = Bank.SystemWithdraw(accountId, amount, reason, actor)
+    local ok, err = Bank.SystemWithdraw(accountId, amount, reason, actor, origin)
     if ok then logSystemMove(('withdrawal from account #%s'):format(tostring(accountId)), amount, reason, actor, by) end
     return ok, err
 end)
 
 --- Move money between two accounts — payroll out of a business account.
 exports('BankSystemTransfer', function(fromId, toId, amount, opts)
+    local origin = Registry.caller()
     local by = Log.byCaller()
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
-    local ok, err = Bank.SystemTransfer(fromId, toId, amount, reason, actor)
+    local ok, err = Bank.SystemTransfer(fromId, toId, amount, reason, actor, origin)
     if ok then
         logSystemMove(('transfer from account #%s to #%s'):format(tostring(fromId), tostring(toId)), amount, reason, actor, by)
     end

@@ -3607,7 +3607,7 @@ end</code></pre>
 <li><strong>Whole amounts only.</strong> A fraction, zero, a string or NaN is refused with <code>'Amount must be a whole number of 1 or more'</code>, never rounded.</li>
 <li><strong>Refused outright:</strong> anything on a frozen account, and a transfer to the same account.</li>
 <li><strong>No money between a player's own characters.</strong> With <code>Config.BlockOwnCharacterTransfers</code> on (the default), "That is another character of the same player: money cannot pass between them": no transfers, payments, withdrawals or shared accounts. It covers every way in (<code>BankTransfer</code>, <code>BankDeposit</code>, <code>BankWithdraw</code>, <code>ChargePlayer</code>, <code>GrantBankAccess</code>, ATMs, the phone) except <code>BankSystem*</code> moves.</li>
-<li><strong>Every transaction fires <code>whip_core:bank:balanceChanged</code>.</strong></li>
+<li><strong>Follow committed ledger entries with <a href="#bank-transaction-committed"><code>whip_core:bank:transactionCommitted</code></a>.</strong> For a live balance display, keep using <code>whip_core:bank:balanceChanged</code>.</li>
 <li><strong>Reads wait for the database.</strong> Read when the player asks (opening an app, pressing an ATM), not every frame or on a timer. To show a balance, use <a href="#getbalance"><code>GetBalance</code></a>, which reads memory after its first call, or follow <code>whip_core:bank:balanceChanged</code>.</li>
 </ul>
 <h2 id="guide-payments">Charging a Player</h2>
@@ -12666,6 +12666,7 @@ end)</code></pre>
 <table class="event-table">
 <tr><th>Event</th><th>Payload</th><th>When</th></tr>
 <tr><td>whip_core:bank:balanceChanged</td><td><code>{ type, accountId, amount, actorCharId, newBalance, message, … }</code></td><td>Any deposit, withdrawal or transfer. A <code>'transfer'</code> has <code>fromAccountId</code>, <code>toAccountId</code>, <code>fromBalance</code>, <code>toBalance</code> instead of <code>accountId</code> and <code>newBalance</code></td></tr>
+<tr><td>whip_core:bank:transactionCommitted</td><td><a href="#bank-transaction-committed">Committed bank entry</a></td><td>One ledger entry after its write succeeds. A transfer has both accounts in one event.</td></tr>
 <tr><td>whip_core:bank:accountChanged</td><td><code>{ accountId, what }</code></td><td>No money moved. <code>what</code>: <code>'label'</code>, <code>'type'</code>, <code>'owner'</code>, <code>'frozen'</code>, <code>'main'</code>, <code>'closed'</code> or <code>'access'</code> (Banks page only, not job rank changes)</td></tr>
 </table>
 
@@ -12855,6 +12856,15 @@ end)</code></pre>
 }
 -- a transfer has fromAccountId / toAccountId, fromBalance / toBalance, and
 -- fromOwnerCharId, fromAccountType, fromLabel, toOwnerCharId, toAccountType, toLabel</code></pre>
+<h3 id="bank-transaction-committed">Committed bank entries</h3>
+<p>Listen on the server with <code>AddEventHandler</code>. A deposit has <code>to</code>, a withdrawal has <code>from</code>, and a transfer has both. Each side carries <code>accountId</code>, <code>ownerCharId</code> (if any), <code>accountType</code>, <code>jobId</code> (if any) and the <code>balanceAfter</code> that entry left. These are recorded with the money, so another payment or an account owner change cannot change what this entry says.</p>
+<pre><code class="lang-lua">AddEventHandler('whip_core:bank:transactionCommitted', function(tx)
+    if GetInvokingResource() ~= 'whip_core' then return end
+    print(('Bank entry #%d: %s $%d by %s'):format(tx.txId, tx.type, tx.amount, tx.sourceResource))
+end)</code></pre>
+<p><code>actorCharId</code> is who acted, independent of the account owner. <code>sourceResource</code> is the resource that asked, captured at the export before it can wait. <code>message</code> is what the ledger says and <code>createdAt</code> is when it wrote the entry, in Unix seconds. Use <code>txId</code> to identify an entry and <code>operationId</code> to group entries that landed together, such as a Director payout that pays in and transfers in one write.</p>
+<p><code>exports.whip_core:GetBankTransaction(txId)</code> reads the same shape, or returns <code>false, why</code>. Existing ledger rows have their original amounts and balances, with no captured ownership, resource or operation ID. The live event is sent from a background queue after the write. It may be missed if the server stops, the queue fills, or the read fails. Its ledger row still exists. An entry ID identifies a row and does not guarantee the order in which concurrent notifications arrive. A refused or rolled-back write emits no committed entry.</p>
+
 <h2 id="examples">Examples</h2>
 <p class="lede">Short recipes for patterns the tutorials and guides don't show: repairing on the client after the server agrees, refunding a failed sale, vehicle parameters, reacting to shop events, and calling another WHIP resource.</p>
 <div class="info-box tip"><strong>Declare in <code>Whip.register</code>.</strong> Secure events, callbacks, actions and items registered straight from the top of a file vanish when whip_core restarts (<a href="#patterns-satellite">the satellite helper</a>). <code>AddEventHandler</code> needs neither. Items such as <code>repair_kit</code> aren't shipped: define them first with <a href="#registeritem"><code>RegisterItem</code></a> or <code>Config.Items</code>.</div>

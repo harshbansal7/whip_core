@@ -904,6 +904,12 @@ function whip_core:GetJobBankAccounts(job) end
 ---@async
 function whip_core:GetBankTransactions(accountId, limit, offset) end
 
+--- Read one bank ledger entry in the same shape as `whip_core:bank:transactionCommitted`.
+---@param txId integer
+---@return WhipEvtBankTransactionCommitted|false transaction
+---@return string|nil why
+function whip_core:GetBankTransaction(txId) end
+
 --- Get the access list for a bank account.
 ---@param accountId number Account ID
 ---@return WhipBankAccess[]

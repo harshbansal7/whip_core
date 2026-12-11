@@ -191,6 +191,27 @@
 ---@field fromOwnerCharId number|nil  transfer: also fromAccountType, fromLabel
 ---@field toOwnerCharId number|nil    transfer: also toAccountType, toLabel
 
+--- S  whip_core:bank:transactionCommitted — one committed ledger row, with parties copied when it was written.
+--- The same shape comes from GetBankTransaction. Follow balanceChanged for a live display.
+---@class WhipEvtBankTransactionCommitted
+---@field txId integer ID of the bank statement entry, unique within this database
+---@field operationId string|nil Shared by entries written together in one bank operation. Older entries have none.
+---@field type 'deposit'|'withdraw'|'transfer'|'payment'
+---@field amount integer Positive whole dollars moved
+---@field actorCharId integer|nil The character acting, which can differ from either owner
+---@field sourceResource string|nil The resource that asked, captured before the call can wait. Older entries have none.
+---@field message string|nil The bank statement's reason
+---@field createdAt integer Unix seconds, when the ledger row was written
+---@field from WhipBankTransactionParty|nil The debited account, if any
+---@field to WhipBankTransactionParty|nil The credited account, if any
+
+---@class WhipBankTransactionParty
+---@field accountId integer
+---@field ownerCharId integer|nil Nil for an unowned account or an older entry
+---@field accountType 'personal'|'savings'|'shared'|'business'|nil Nil on entries from before this event
+---@field jobId integer|nil The linked job, if any
+---@field balanceAfter integer|nil Balance this entry left, even if another operation has already moved it again
+
 -- ============================================
 -- Shops
 -- ============================================

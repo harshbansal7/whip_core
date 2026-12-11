@@ -342,11 +342,11 @@ function Money.charge(source, amount, opts, owner, why, saveWith)
         -- Held: checked now, written by the write it pays for (Stores.carryWithAction, below).
         local ok, err
         if saveWith == 'held' then
-            local queries, landedOrWhy = Bank.prepareWithdraw(accountId, amount, player.charId, reason)
+            local queries, landedOrWhy = Bank.prepareWithdraw(accountId, amount, player.charId, reason, owner)
             ok, err = queries ~= nil, landedOrWhy
             if ok then held = { queries = queries, announce = landedOrWhy } end
         else
-            ok, err = Bank.Withdraw(accountId, amount, player.charId, reason, withStores and { with = withStores } or nil)
+            ok, err = Bank.Withdraw(accountId, amount, player.charId, reason, withStores and { with = withStores } or nil, owner)
         end
         if not ok then
             ---@cast err string|nil
@@ -459,7 +459,7 @@ local function payBack(rec, amount)
     local reasonText = 'Refund: ' .. rec.reason
 
     if rec.method == 'bank' then
-        local ok, err = Bank.SystemDeposit(rec.accountId, amount, reasonText, rec.charId)
+        local ok, err = Bank.SystemDeposit(rec.accountId, amount, reasonText, rec.charId, nil, rec.owner)
         if ok then return true end
         print(('[whip_core:money] bank refund of $%d to account %s failed (%s) — refunding in cash')
             :format(amount, tostring(rec.accountId), tostring(err)))
@@ -493,7 +493,7 @@ local function payBack(rec, amount)
         if ok then return true end
     elseif currency == 'cash' then
         local acct = Bank.GetDefaultAccount(rec.charId)
-        if acct and Bank.SystemDeposit(acct.accountId, amount, reasonText .. ' (you had left)', rec.charId) then
+        if acct and Bank.SystemDeposit(acct.accountId, amount, reasonText .. ' (you had left)', rec.charId, nil, rec.owner) then
             return true
         end
     end
@@ -670,7 +670,7 @@ function Money.pay(who, amount, opts, owner, why)
         accountId = acct.accountId
     end
     -- SystemDeposit: the payer is a resource, not the player, so no permission of theirs is asked.
-    local ok, err = Bank.SystemDeposit(accountId, amount, reason, charId)
+    local ok, err = Bank.SystemDeposit(accountId, amount, reason, charId, nil, owner)
     if not ok then return false, err or 'The bank refused it' end
     if owner ~= GetCurrentResourceName() then
         Log.write(charId, 'bank_system', {

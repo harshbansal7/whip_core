@@ -787,6 +787,36 @@ Migrations.list = {
             return true
         end,
     },
+    {
+        id   = '048_bank_transaction_context',
+        note = 'Keep the account parties and calling resource on new ledger rows, as they were when the money '
+            .. 'moved. An operation can write more than one entry. Existing entries keep their original fields.',
+        run = function()
+            -- Older MariaDB versions rebuild this table for ADD COLUMN. Group the missing parts
+            -- in one ALTER, and still allow a retry if some were already added.
+            local columns = {
+                { 'operationId', 'VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin' },
+                { 'sourceResource', 'VARCHAR(255)' },
+                { 'fromOwnerCharId', 'INT UNSIGNED' },
+                { 'toOwnerCharId', 'INT UNSIGNED' },
+                { 'fromAccountType', 'VARCHAR(16)' },
+                { 'toAccountType', 'VARCHAR(16)' },
+                { 'fromJobId', 'INT UNSIGNED' },
+                { 'toJobId', 'INT UNSIGNED' },
+            }
+            local changes = {}
+            for _, column in ipairs(columns) do
+                if not Migrations.has.column('bank_transactions', column[1]) then
+                    changes[#changes + 1] = ('ADD COLUMN `%s` %s DEFAULT NULL'):format(column[1], column[2])
+                end
+            end
+            if not Migrations.has.index('bank_transactions', 'uq_tx_operation_type') then
+                changes[#changes + 1] = 'ADD UNIQUE INDEX `uq_tx_operation_type` (`operationId`, `type`)'
+            end
+            if #changes > 0 then MySQL.query.await('ALTER TABLE `bank_transactions` ' .. table.concat(changes, ', ')) end
+            return true
+        end,
+    },
 }
 
 -- ============================================
