@@ -162,6 +162,7 @@
 ---@field item string
 ---@field slot WhipInventorySlot The slot's data
 ---@field addr WhipStoreAddr
+---@field consumed number How many the use took: 1 when one was used up, 0 when it was kept
 
 --- S  whip_core:item:given — one player gave another an item.
 ---@class WhipEvtItemGiven

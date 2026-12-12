@@ -2136,6 +2136,9 @@ function Inventory.useItem(source, player, container, slot)
     -- Record cooldown
     Inventory.Cooldowns[source][itemKey] = now
 
+    -- How many this use took, for the event: a declared timed use already took one (alreadyLogged).
+    local consumed = alreadyLogged and 1 or 0
+
     -- Only consume if the handler said to
     if shouldConsume then
         -- Consume what was used, not whatever is in the slot now: during a yielding handler the
@@ -2163,14 +2166,16 @@ function Inventory.useItem(source, player, container, slot)
                 :format(itemKey, tostring(player.fullName)))
         elseif live.amount > 1 then
             live.amount = live.amount - 1
+            consumed = 1
         else
             Inventory.clearSlot(cache, container, slot)
+            consumed = 1
         end
     end
 
     -- Fire event for other scripts (whip_core:item:used).
-    WhipEmit('whip_core:item:used',
-        { source = source, item = itemKey, slot = slotData, addr = Inventory.pocketAddr(source, container, slot) })
+    WhipEmit('whip_core:item:used', { source = source, item = itemKey, slot = slotData,
+        addr = Inventory.pocketAddr(source, container, slot), consumed = consumed })
 
     -- Third: the use was already logged (the caller must not write a second 'used' row).
     return true, nil, alreadyLogged
