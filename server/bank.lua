@@ -151,9 +151,21 @@ local function noteBalance(accountId, balance)
     _balanceTick = _balanceTick + 1
 end
 
+-- WHO ASKED. A call from another resource runs in a thread of its own (FiveM gives each one its own coroutine), so
+-- the resource an export names at its start is still the one asking when the money moves, after any database wait.
+local askedBy = setmetatable({}, { __mode = 'k' })   -- [thread] = resource name; gone with the thread
+
+--- Note the resource calling this export, for the bank events it leads to (their `resource`). FIRST THING in an
+--- export, before anything can yield (Registry.caller). Nothing is noted for whip_core's own calls.
+function Bank.noteCaller()
+    local thread, res = coroutine.running(), GetInvokingResource()
+    if thread and res and res ~= GetCurrentResourceName() then askedBy[thread] = res end
+end
+
 --- WhipEmit for this file's bank events, keeping the balances and main accounts above true.
 local function bankEmit(name, tx)
     if type(tx) == 'table' then
+        tx.resource = askedBy[coroutine.running()]
         if name == 'whip_core:bank:balanceChanged' then
             if tx.accountId ~= nil then noteBalance(tx.accountId, tx.newBalance) end
             if tx.fromAccountId ~= nil then noteBalance(tx.fromAccountId, tx.fromBalance) end
@@ -509,7 +521,8 @@ function Bank.SetAccountOwner(accountId, newOwnerCharId)
     end
     if not Bank._permCache[newOwnerCharId] then Bank._permCache[newOwnerCharId] = {} end
     Bank._permCache[newOwnerCharId][accountId] = 'owner'
-    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'owner' })
+    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'owner', value = newOwnerCharId,
+        was = previous[1] and previous[1].charId })
     return true
 end
 
@@ -1219,7 +1232,8 @@ function Bank.SetFrozen(accountId, frozen)
             tostring(accountId), tostring(err)))
         return false, DB_ERROR
     end
-    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'frozen' })
+    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'frozen', value = frozen == true,
+        was = DbBool(account.frozen) })
     return true
 end
 
@@ -1230,13 +1244,15 @@ end
 ---@return string|nil err
 function Bank.SetLabel(accountId, label)
     if type(label) ~= 'string' or label == '' or #label > 50 then return false, 'An account label is 1 to 50 characters' end
+    local before = Bank.GetAccount(accountId)   -- for `was`; a failed read leaves it out
     local ok, err = pcall(MySQL.update.await,
         'UPDATE `bank_accounts` SET `label` = ? WHERE `accountId` = ? AND `closedAt` IS NULL', { label, accountId })
     if not ok then
         print(('[whip_core:bank] ERROR renaming account %s: %s'):format(tostring(accountId), tostring(err)))
         return false, DB_ERROR
     end
-    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'label' })
+    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'label', value = label,
+        was = before and before.label })
     return true
 end
 
@@ -1262,7 +1278,7 @@ function Bank.SetType(accountId, accountType)
         print(('[whip_core:bank] ERROR changing the type of account %s: %s'):format(tostring(accountId), tostring(err)))
         return false, DB_ERROR
     end
-    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'type' })
+    bankEmit('whip_core:bank:accountChanged', { accountId = accountId, what = 'type', value = accountType, was = account.type })
     return true
 end
 
@@ -1533,6 +1549,7 @@ end)
 ---@return table|false account
 ---@return string|nil err
 exports('CreateBankAccount', function(owner, label, opts)
+    Bank.noteCaller()
     if label == false then label = nil end   -- false = not given
     if opts ~= nil and type(opts) ~= 'table' then return false, "opts is { type?, job? }: CreateBankAccount(owner, label, { type = 'savings' })" end
     local accountType, job = opts and opts.type, opts and opts.job
@@ -1569,6 +1586,7 @@ end)
 --- a savings or shared account, not their personal one and not a job's (that closes with the job).
 --- Leave `who` out when your own code decides (trusted).
 exports('CloseBankAccount', function(accountId, who)
+    Bank.noteCaller()
     if who ~= nil then
         local charId, why = WhoIs(who)
         if not charId then return false, why end
@@ -1592,6 +1610,7 @@ end)
 --- Trusted — your code decides who may; the activity log records which resource did it.
 exports('SetBankAccountFrozen', function(accountId, frozen)
     local by = Log.byCaller()   -- before anything can yield
+    Bank.noteCaller()
     local ok, err = Bank.SetFrozen(accountId, frozen == true)
     if ok then
         Log.write(nil, 'bank_system', {
@@ -1604,6 +1623,7 @@ end)
 
 --- Give a person a role on an account. `grantedBy` is a person too, and must be allowed to grant it.
 exports('GrantBankAccess', function(accountId, who, role, grantedBy)
+    Bank.noteCaller()
     local charId, why = WhoIs(who)
     if not charId then return false, why end
     local byCharId, byWhy = WhoIs(grantedBy)
@@ -1622,6 +1642,7 @@ exports('CanGrantBankAccess', function(accountId, who, role, grantedBy)
 end)
 
 exports('RevokeBankAccess', function(accountId, who, revokedBy)
+    Bank.noteCaller()
     local charId, why = WhoIs(who)
     if not charId then return false, why end
     local byCharId, byWhy = WhoIs(revokedBy)
@@ -1642,6 +1663,7 @@ local function optsReason(opts)
 end
 
 exports('BankDeposit', function(accountId, amount, actor, opts)
+    Bank.noteCaller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
@@ -1650,6 +1672,7 @@ exports('BankDeposit', function(accountId, amount, actor, opts)
 end)
 
 exports('BankWithdraw', function(accountId, amount, actor, opts)
+    Bank.noteCaller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
@@ -1658,6 +1681,7 @@ exports('BankWithdraw', function(accountId, amount, actor, opts)
 end)
 
 exports('BankTransfer', function(fromId, toId, amount, actor, opts)
+    Bank.noteCaller()
     local reason, bad = optsReason(opts)
     if bad then return false, bad end
     local charId, why = WhoIs(actor)
@@ -1673,6 +1697,7 @@ end)
 --- Pay money into an account — a sale's takings, a wage, a refund.
 exports('BankSystemDeposit', function(accountId, amount, opts)
     local by = Log.byCaller()   -- before anything can yield
+    Bank.noteCaller()
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
     local ok, err = Bank.SystemDeposit(accountId, amount, reason, actor)
@@ -1684,6 +1709,7 @@ end)
 --- one without enough in it.
 exports('BankSystemWithdraw', function(accountId, amount, opts)
     local by = Log.byCaller()
+    Bank.noteCaller()
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
     local ok, err = Bank.SystemWithdraw(accountId, amount, reason, actor)
@@ -1694,6 +1720,7 @@ end)
 --- Move money between two accounts — payroll out of a business account.
 exports('BankSystemTransfer', function(fromId, toId, amount, opts)
     local by = Log.byCaller()
+    Bank.noteCaller()
     local reason, actor, bad = reasonAndActor(opts)
     if bad then return false, bad end
     local ok, err = Bank.SystemTransfer(fromId, toId, amount, reason, actor)

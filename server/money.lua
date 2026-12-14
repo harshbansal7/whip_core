@@ -718,6 +718,7 @@ end)
 --- Keep the receipt if the thing being paid for can still fail, and hand it to RefundPlayer if it does.
 exports('ChargePlayer', function(source, amount, opts)
     local owner = Registry.caller()   -- first, before anything can yield
+    Bank.noteCaller()
     local why = Log.reasonFrom(type(opts) == 'table' and opts.reason or nil)
     -- Inside the satellite's SecureEvent the payment lands WITH what it pays for: a crash between
     -- paying and delivering can't keep the money and lose the goods.
@@ -727,6 +728,7 @@ end)
 --- Give back a payment ChargePlayer took — all of it, or `amount`. `true`, or `false, reason`.
 exports('RefundPlayer', function(receipt, amount)
     local owner = Registry.caller()
+    Bank.noteCaller()
     return Money.refund(receipt, amount, owner)
 end)
 
@@ -736,6 +738,7 @@ end)
 ---     exports.whip_core:PayPlayer({ charId = 12 }, 250, { method = 'bank', reason = 'Wages' })
 exports('PayPlayer', function(who, amount, opts)
     local owner = Registry.caller()   -- first, before anything can yield
+    Bank.noteCaller()
     local why = Log.reasonFrom(type(opts) == 'table' and opts.reason or nil)
     local ok, result = Money.pay(who, amount, opts, owner, why)
     if not ok then return false, result end
